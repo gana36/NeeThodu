@@ -230,20 +230,58 @@ If you see OOM error: reduce `--batch_size` to 16 or 8.
 
 Kill test after 2-3 minutes with `Ctrl+C`.
 
-### Step 8 — Launch Full Pipeline
+### Step 8 — Launch Full Pipeline (3 Instances in Parallel)
 
+> **What we tried first and why it didn't work:**
+>
+> - **`torch.compile(model, mode="reduce-overhead")`** — Added to translate.py hoping for a speedup. Made things ~4x *slower* in practice. The benchmark test used identical short sentences so the compiled graph was reused every batch. Real data has variable-length text → different padded shapes every batch → torch.compile recompiles the graph each time, adding ~3-4s of overhead per batch on top of the ~1s generation time. Removed it.
+>
+> - **Flash Attention (`flash_attention_2`)** — Tried to install `flash-attn` to speed up attention computation. Failed because PyTorch was installed with CUDA 11.8 but the system CUDA toolkit installed via apt was CUDA 12.0 — version mismatch caused the build to fail. Even if it had worked, the translation bottleneck is the generation loop, not attention, so the gain would have been marginal.
+>
+> - **Single instance sequential run** — With real data (long captions, variable lengths), the actual speed is ~4.5s/batch at batch_size=64, giving ~134 hours for sharegpt4v_mix alone. Running all 3 datasets sequentially on one instance would take ~7.5 days.
+>
+> **Solution: 3 instances in parallel, one per dataset.**
+
+**Step 8a — Create AMI from the running g5.xlarge**
+
+In EC2 Console: select the running instance → Actions → Image and templates → Create image.
+Name it `neethodu-gpu-translation-env`. Wait ~10 minutes for status to change to Available.
+
+**Step 8b — Request vCPU quota increase**
+
+Default limit is 4 vCPUs (= 1 g5.xlarge). To run 3 instances you need 12 vCPUs.
+
+Go to AWS Console → Service Quotas → EC2 → search "Running On-Demand G and VT instances" → Request increase to 12. AWS approves within a few hours.
+
+**Step 8c — Launch 2 more instances from AMI**
+
+Once quota is approved, launch 2 instances from the AMI (My AMIs tab), g5.xlarge, with `ec2-s3-access` IAM role attached.
+
+**Step 8d — Start translation on each instance**
+
+Instance 1 (already running):
 ```bash
-cd ~/translation_pipeline
-nohup ./run_all.sh > ~/translation_pipeline/logs/pipeline.log 2>&1 &
-echo "PID: $!"
+# sharegpt4v_mix is already running
+tail -f ~/NeeThodu/translation_pipeline/logs/sharegpt4v_mix.log
 ```
 
-This runs all 3 datasets sequentially:
-1. `sharegpt4v_mix` — 665K pairs (~15-20 hrs)
-2. `sharegpt4v_instruct` — 100K pairs (~3-4 hrs)
-3. `llava_instruct` — 150K pairs (~12-15 hrs)
+Instance 2:
+```bash
+source ~/venv/bin/activate
+cd ~/NeeThodu/translation_pipeline
+nohup python3 translate.py --dataset sharegpt4v_instruct --batch_size 64 > logs/sharegpt4v_instruct.log 2>&1 &
+```
 
-**Total estimated time: 2-3 days**
+Instance 3:
+```bash
+source ~/venv/bin/activate
+cd ~/NeeThodu/translation_pipeline
+nohup python3 translate.py --dataset llava_instruct --batch_size 64 > logs/llava_instruct.log 2>&1 &
+```
+
+All 3 write to separate S3 keys so there is no conflict.
+
+**Total wall time: ~5.5 days** (dominated by sharegpt4v_mix at ~134 hours)
 
 ### Step 9 — Monitor Progress
 
@@ -297,9 +335,11 @@ s3://neethodu-telugu-llm/
 |---|---|---|
 | t3.large (data collection) | ~4-6 hrs | ~$0.50 |
 | S3 storage (~50GB) | per month | ~$1.15/month |
-| g5.xlarge (translation) | ~60-70 hrs | ~$60-70 |
+| g5.xlarge × 1 (sharegpt4v_mix) | ~134 hrs | ~$135 |
+| g5.xlarge × 1 (sharegpt4v_instruct) | ~20 hrs | ~$20 |
+| g5.xlarge × 1 (llava_instruct) | ~25 hrs | ~$25 |
 | Data transfer EC2→S3 (same region) | — | Free |
-| **Total** | | **~$65-75** |
+| **Total** | | **~$182** |
 
 ---
 
