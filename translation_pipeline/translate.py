@@ -151,7 +151,12 @@ def translate_batch(texts, tokenizer, model, ip, batch_size, s3, checkpoint_key,
             ).to(device)
 
             with torch.no_grad():
-                out = model.generate(**enc, num_beams=4, max_length=256)
+                out = model.generate(
+                    **enc,
+                    num_beams=1,
+                    do_sample=False,
+                    max_new_tokens=256,
+                )
 
             decoded = tokenizer.batch_decode(out, skip_special_tokens=True)
             decoded = ip.postprocess_batch(decoded, lang=TGT_LANG)
